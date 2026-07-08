@@ -1,11 +1,13 @@
 // ============================================================
 // GAMMA X BACKEND — Nifty + Sensex Fair Value & Gamma Blast Engine
 // Angel One SmartAPI (auto-TOTP) + optionGreek auto-IV
-// Env vars needed on Render: CLIENT_CODE, PIN, API_KEY, TOTP_SECRET
+// Env vars needed on Render: CLIENT_CODE, PIN, API_KEY, TOTP_SECRET,
+// SHEET_WEBHOOK_URL (optional), VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY (for push alerts)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
 const { authenticator } = require('otplib');
+const webpush = require('web-push');
 
 const app = express();
 app.use(cors());
@@ -99,7 +101,188 @@ async function getVIX() {
   return null;
 }
 
+// ---------------- Historical candles + 0.2711% Reversal Levels ----------------
+async function getHistoricalCandles(idx, interval, fromdate, todate) {
+  const cfg = INDEXES[idx];
+  const d = await apiPost('/rest/secure/angelbroking/historical/v1/getCandleData', {
+    exchange: cfg.exch, symboltoken: cfg.token, interval, fromdate, todate
+  });
+  if (d.status && Array.isArray(d.data)) return d.data; // [timestamp, open, high, low, close, volume][]
+  throw new Error('historical candle fetch failed: ' + (d.message || JSON.stringify(d.errorcode || '')));
+}
+
+function istNow() { return new Date(Date.now() + 5.5 * 3600 * 1000); }
+function istDateStr(d) {
+  const yyyy = d.getUTCFullYear(), mm = String(d.getUTCMonth() + 1).padStart(2, '0'), dd = String(d.getUTCDate()).padStart(2, '0');
+  return yyyy + '-' + mm + '-' + dd;
+}
+function istTimeStr(d) {
+  return String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+}
+
+// The 0.2711% first-5-min-candle reversal level strategy:
+//   A = firstCandleHigh × (1 + 0.2711%)   → tends to reverse price down when approached
+//   B = firstCandleLow  × (1 − 0.2711%)   → tends to reverse price up when approached
+//   A close BEYOND either level (not just a touch) signals a bigger momentum move
+async function computeReversalLevels(idx) {
+  const now = istNow();
+  const dateStr = istDateStr(now);
+  const fromFirst = dateStr + ' 09:15';
+  const toFirst = dateStr + ' 09:20';
+
+  const firstCandles = await getHistoricalCandles(idx, 'FIVE_MINUTE', fromFirst, toFirst);
+  if (!firstCandles.length) throw new Error('First 5-min candle not available yet (market may not have opened, or data not published yet)');
+  const [ts, o, h, l, c] = firstCandles[0];
+  const A = +(h * (1 + 0.002711)).toFixed(2);
+  const B = +(l * (1 - 0.002711)).toFixed(2);
+
+  let signal = 'NONE', signalTime = null;
+  try {
+    const nowStr = dateStr + ' ' + istTimeStr(now);
+    const dayCandles = await getHistoricalCandles(idx, 'FIVE_MINUTE', fromFirst, nowStr);
+    for (const cd of dayCandles) {
+      const close = cd[4], t = cd[0];
+      if (close > A) { signal = 'BULLISH_CONFIRMED'; signalTime = t; break; }
+      if (close < B) { signal = 'BEARISH_CONFIRMED'; signalTime = t; break; }
+    }
+  } catch (e) { /* keep signal NONE if this secondary fetch fails */ }
+
+  const spot = await getSpot(idx);
+  return {
+    index: idx, date: dateStr,
+    firstCandle: { time: ts, open: o, high: h, low: l, close: c },
+    A, B, spot: +spot.toFixed(2),
+    distanceToA: +(A - spot).toFixed(2),
+    distanceToB: +(spot - B).toFixed(2),
+    signal, signalTime,
+    note: 'A/B are reversal-tendency levels from the first 5-min candle (±0.2711%). A confirmed close beyond either level signals a larger momentum move in that direction, per your rule.'
+  };
+}
+
+// ---------------- Historical Zone Clustering (automates your manual process) ----------------
+// Your manual process: (1) scroll back through past days, find where price
+// has previously reversed near a given price zone, (2) draw horizontal lines
+// there, (3) cross-check today's OI/gamma at that zone before trusting it.
+// This automates step 1-2 using Angel's real daily OHLC history, then step 3
+// happens where it's combined with allLevels (live OI/gamma/IV) in the route.
+let dailyHistoryCache = new Map(); // idx -> { date, days, candles }
+async function getDailyHistory(idx, days) {
+  const today = istDateStr(istNow());
+  const cached = dailyHistoryCache.get(idx);
+  if (cached && cached.date === today && cached.days === days) return cached.candles;
+  const toD = istNow();
+  const fromD = new Date(toD.getTime() - days * 86400000);
+  const fromStr = istDateStr(fromD) + ' 09:15';
+  const toStr = istDateStr(toD) + ' 15:30';
+  const candles = await getHistoricalCandles(idx, 'ONE_DAY', fromStr, toStr);
+  dailyHistoryCache.set(idx, { date: today, days, candles });
+  return candles;
+}
+
+// Every day's High and Low is a place price actually reversed intraday — this
+// clusters those points (across many past days) into zones by proximity, so a
+// zone with many touches is exactly what you were finding manually.
+function clusterSwingZones(candles, tolerancePct) {
+  const points = [];
+  for (const cd of candles) {
+    const [ts, o, h, l, c] = cd;
+    points.push({ price: h, type: 'HIGH', time: ts });
+    points.push({ price: l, type: 'LOW', time: ts });
+  }
+  points.sort((a, b) => a.price - b.price);
+
+  const clusters = [];
+  let current = [];
+  for (const p of points) {
+    if (current.length === 0) { current.push(p); continue; }
+    const last = current[current.length - 1];
+    if (Math.abs(p.price - last.price) <= last.price * tolerancePct) current.push(p);
+    else { clusters.push(current); current = [p]; }
+  }
+  if (current.length) clusters.push(current);
+
+  const now = Date.now();
+  return clusters
+    .map(pts => {
+      const center = pts.reduce((s, x) => s + x.price, 0) / pts.length;
+      const lastTouch = Math.max(...pts.map(p => new Date(p.time).getTime()));
+      const highCount = pts.filter(p => p.type === 'HIGH').length;
+      const lowCount = pts.filter(p => p.type === 'LOW').length;
+      return {
+        level: +center.toFixed(2), touchCount: pts.length, highCount, lowCount,
+        lastTouchDaysAgo: +((now - lastTouch) / 86400000).toFixed(1),
+        type: highCount > lowCount ? 'RESISTANCE-HISTORY' : lowCount > highCount ? 'SUPPORT-HISTORY' : 'MIXED-HISTORY'
+      };
+    })
+    .filter(z => z.touchCount >= 2); // singleton = noise, not a real zone
+}
+
+async function computeHistoricalZones(idx, days) {
+  const candles = await getDailyHistory(idx, days);
+  if (!candles.length) return [];
+  const zones = clusterSwingZones(candles, 0.0015); // ~0.15% clustering tolerance
+  const maxTouch = Math.max(...zones.map(z => z.touchCount), 1);
+  for (const z of zones) {
+    const recencyBoost = Math.max(0, 1 - z.lastTouchDaysAgo / days);
+    z.historyScore = Math.round(100 * (0.7 * (z.touchCount / maxTouch) + 0.3 * recencyBoost));
+  }
+  return zones.sort((a, b) => b.historyScore - a.historyScore);
+}
+
+// ---------------- Breakout Cascade Confirmation ----------------
+// A single level break can be a fakeout. But when price CLOSES beyond several
+// historical zones in a row, in the same direction, within a short window —
+// that's a real momentum move, not noise. This walks today's 5-min candles
+// against the zone list and counts exactly that cascade, plus a volume check.
+async function computeBreakoutConfirmation(idx, zones) {
+  const now = istNow();
+  const dateStr = istDateStr(now);
+  const fromStr = dateStr + ' 09:15';
+  const toStr = dateStr + ' ' + istTimeStr(now);
+
+  let candles;
+  try { candles = await getHistoricalCandles(idx, 'FIVE_MINUTE', fromStr, toStr); }
+  catch (e) { return { direction: 'NONE', cascadeCount: 0, breaksInWindow: [], confirmationScore: 0, label: 'Intraday candle data unavailable right now' }; }
+  if (candles.length < 2) return { direction: 'NONE', cascadeCount: 0, breaksInWindow: [], confirmationScore: 0, label: 'Not enough candles yet today' };
+
+  const zoneLevels = zones.map(z => z.level).sort((a, b) => a - b);
+  const breaks = [];
+  for (let i = 1; i < candles.length; i++) {
+    const prevClose = candles[i - 1][4], close = candles[i][4], time = candles[i][0];
+    for (const lvl of zoneLevels) {
+      if (prevClose < lvl && close > lvl) breaks.push({ time, level: lvl, direction: 'UP' });
+      if (prevClose > lvl && close < lvl) breaks.push({ time, level: lvl, direction: 'DOWN' });
+    }
+  }
+  if (!breaks.length) return { direction: 'NONE', cascadeCount: 0, breaksInWindow: [], confirmationScore: 0, label: 'No historical zone broken yet today' };
+
+  const WINDOW_MS = 45 * 60 * 1000;
+  const nowMs = new Date(candles[candles.length - 1][0]).getTime();
+  const recent = breaks.filter(b => nowMs - new Date(b.time).getTime() <= WINDOW_MS);
+  const upCount = recent.filter(b => b.direction === 'UP').length;
+  const downCount = recent.filter(b => b.direction === 'DOWN').length;
+  const direction = downCount > upCount ? 'DOWN' : upCount > downCount ? 'UP' : 'NONE';
+  const cascadeCount = Math.max(upCount, downCount);
+
+  const recentVol = candles.slice(-3).reduce((s, c) => s + c[5], 0) / 3;
+  const priorCandles = candles.slice(0, -3);
+  const priorVol = priorCandles.length ? priorCandles.reduce((s, c) => s + c[5], 0) / priorCandles.length : recentVol;
+  const volRatio = priorVol > 0 ? recentVol / priorVol : 1;
+
+  const confirmationScore = Math.round(Math.min(100, cascadeCount * 20 + Math.min(volRatio * 10, 30)));
+  const label = cascadeCount >= 4 ? 'STRONG cascade — big move likely in progress'
+    : cascadeCount >= 2 ? 'Moderate cascade — momentum building, watch for continuation'
+    : 'Single break — could still reverse, wait for a 2nd zone to confirm';
+
+  return {
+    direction, cascadeCount, breaksInWindow: recent, volRatio: +volRatio.toFixed(2),
+    confirmationScore, label,
+    note: 'When price CLOSES beyond 2+ historical zones in the same direction within 45 minutes, with rising volume, it usually has real follow-through rather than being a fakeout.'
+  };
+}
+
 // ---------------- NSE OI enrichment (Nifty) ----------------
+
 // optionGreek endpoint OI nahi deta, isliye NSE se strike-wise OI merge karte hain
 const NSE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36';
 let oiCache = { key: null, at: 0, map: null };
@@ -163,6 +346,73 @@ async function getOptionGreeks(idx, expiry) {
 // ACTUAL traded LTP per strike independently (via scrip master token + bulk quote
 // API) so fairValue (our model) and ltp (real market price) are genuinely two
 // different numbers, and the gap between them ("edge") becomes a real signal.
+// ---------------- Push Notifications (real phone alerts, works even if PWA is closed) ----------------
+// Uses the standard Web Push protocol — this is what lets a notification (with
+// vibration) reach the phone even when the PWA isn't open, similar in spirit
+// to how an alarm app wakes up in the background. It's a strong system
+// notification + vibration, not literally the phone's alarm-clock ringtone
+// (browsers don't allow web pages to trigger that), but it will alert you.
+const VAPID_PUBLIC_KEY = clean(process.env.VAPID_PUBLIC_KEY);
+const VAPID_PRIVATE_KEY = clean(process.env.VAPID_PRIVATE_KEY);
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  webpush.setVapidDetails('mailto:alerts@gammax.local', VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+}
+const pushSubscriptions = new Map(); // endpoint -> subscription object
+
+async function broadcastPush(payload) {
+  if (!VAPID_PUBLIC_KEY || !pushSubscriptions.size) return;
+  const json = JSON.stringify(payload);
+  for (const [endpoint, sub] of [...pushSubscriptions.entries()]) {
+    try { await webpush.sendNotification(sub, json); }
+    catch (e) {
+      if (e.statusCode === 404 || e.statusCode === 410) pushSubscriptions.delete(endpoint); // stale subscription
+      else console.log('push send failed:', e.message);
+    }
+  }
+}
+
+// ---------------- Ultimate Signal ----------------
+// Combines the highest-priority reads (Dealer Hedge Pressure, IV-spike +
+// price-reversal trigger, market bias / OI flow) into ONE unambiguous pick —
+// a single strike, so there's no "call ya put?" confusion. Deliberately
+// conservative: only fires when multiple things agree, so most of the time
+// it will correctly say nothing.
+function computeUltimateSignal({ ivPriceInflection, marketBias, dealerExposure, cheapBlastCandidates }) {
+  let direction = null;
+  const reasons = [];
+
+  if (ivPriceInflection && ivPriceInflection.triggered) {
+    direction = ivPriceInflection.suggestedSide;
+    reasons.push('IV-spike + price-reversal: ' + ivPriceInflection.reason);
+  }
+
+  const dealerAmplifying = dealerExposure && dealerExposure.dealerHedgePressureScore > 25;
+  if (dealerAmplifying) reasons.push('Dealer hedge pressure amplifying (' + dealerExposure.dealerHedgePressureScore + '/100)');
+
+  if (!direction && marketBias && marketBias.confidence !== 'LOW' && marketBias.suggestedSide !== 'NEUTRAL') {
+    direction = marketBias.suggestedSide;
+    reasons.push('Market bias: ' + marketBias.label + ' (' + marketBias.score + '), OI/momentum confirming');
+  }
+
+  if (!direction) return { triggered: false, reason: 'No clear directional signal right now' };
+  if (!dealerAmplifying) return { triggered: false, reason: 'Direction (' + direction + ') found but dealer hedging not confirming amplification yet' };
+
+  const pool = (cheapBlastCandidates || []).filter(c => c.type === direction);
+  if (!pool.length) return { triggered: false, reason: 'Direction confirmed (' + direction + ') but no real ₹1-20 candidate available right now' };
+
+  const best = pool[0]; // cheapBlastCandidates already sorted by score desc
+  return {
+    triggered: true, strike: best.strike, type: best.type, ltp: best.ltp,
+    cheapBlastScore: best.cheapBlastScore, reasons,
+    label: best.strike + ' ' + best.type + ' — ₹' + best.ltp
+  };
+}
+
+
+// Every time analyze() runs, it (a) logs a fresh targetPrice prediction for the
+// best CE/PE + top cheap-blast pick (throttled so it doesn't spam), and (b)
+// checks any earlier predictions whose horizon has now elapsed, fetches the
+// actual price at that moment, and writes the outcome back — no manual work.
 // ---------------- Auto win-rate logger (Google Sheet via Apps Script Web App) ----------------
 // Every time analyze() runs, it (a) logs a fresh targetPrice prediction for the
 // best CE/PE + top cheap-blast pick (throttled so it doesn't spam), and (b)
@@ -228,6 +478,57 @@ async function checkAndResolvePredictions(idx, rows, spot) {
   }
 }
 
+// ---------------- Historical swing-level memory ----------------
+// The confluence score before this only looked at TODAY's data. This gives it
+// a real memory: every time spot reverses direction by a meaningful amount,
+// that turning point gets logged to the sheet as a "swing level". Over days/
+// weeks this builds a genuine history of where price has repeatedly reversed
+// — exactly the kind of level you were finding manually.
+const swingState = new Map(); // idx -> { dir, extreme, extremeTime }
+
+function detectAndLogSwing(idx, spotArr) {
+  if (!SHEET_WEBHOOK_URL || spotArr.length < 3) return;
+  const cur = spotArr[spotArr.length - 1];
+  const prev = spotArr[spotArr.length - 2];
+  if (cur.price === prev.price) return;
+  const dir = cur.price > prev.price ? 'UP' : 'DOWN';
+  let st = swingState.get(idx);
+  if (!st) { swingState.set(idx, { dir, extreme: cur.price, extremeTime: cur.t }); return; }
+
+  if (dir === st.dir) {
+    if ((dir === 'UP' && cur.price > st.extreme) || (dir === 'DOWN' && cur.price < st.extreme)) {
+      st.extreme = cur.price; st.extremeTime = cur.t;
+    }
+    return;
+  }
+
+  // Direction flipped — the previous extreme was a turning point. Only log it
+  // if the preceding leg was a real move, not just tick noise.
+  const legSize = Math.abs(st.extreme - prev.price);
+  if (legSize > st.extreme * 0.0008) {
+    logToSheet({
+      action: 'logSwing',
+      row: { loggedAt: new Date(st.extremeTime).toISOString(), index: idx, level: +st.extreme.toFixed(2), type: st.dir === 'UP' ? 'HIGH' : 'LOW' }
+    });
+  }
+  swingState.set(idx, { dir, extreme: cur.price, extremeTime: cur.t });
+}
+
+let swingCache = { at: 0, idx: null, data: [] };
+async function getHistoricalSwings(idx) {
+  const REFRESH_MS = 20 * 60 * 1000; // re-read the sheet every 20 min, not every request
+  if (!SHEET_WEBHOOK_URL) return [];
+  if (swingCache.idx === idx && Date.now() - swingCache.at < REFRESH_MS) return swingCache.data;
+  try {
+    const r = await fetch(SHEET_WEBHOOK_URL + '?action=levels&index=' + idx);
+    const d = await r.json();
+    swingCache = { at: Date.now(), idx, data: (d.levels || []) };
+  } catch (e) {
+    console.log('historical swing fetch failed:', e.message);
+  }
+  return swingCache.data;
+}
+
 
 let scripMaster = { at: 0, map: new Map() }; // key: NAME|EXPIRY|STRIKE|TYPE -> {token, exch}
 const SCRIP_MASTER_URL = 'https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json';
@@ -286,6 +587,91 @@ async function getOptionLTPs(idx, expiry, strikeTypeList) {
   return out;
 }
 
+// ---------------- Order Book Depth (genuinely new signal — building pressure BEFORE a move) ----------------
+// FULL mode quote gives best-5 buy/sell orders + total buy/sell quantity per
+// strike. A strike where sell orders massively outweigh buy orders (or vice
+// versa) — WITHOUT price having moved yet — is real order-book pressure
+// building up, which is closer to "detecting a move before it happens" than
+// anything derived from OI/Greeks alone.
+async function getOrderBookDepth(idx, expiry, strikeTypeList) {
+  const cfg = INDEXES[idx];
+  let map;
+  try { map = await ensureScripMaster(); } catch (e) { return {}; }
+
+  const wanted = [];
+  for (const { strike, type } of strikeTypeList) {
+    const info = map.get(cfg.greekName + '|' + expiry + '|' + strike + '|' + type);
+    if (info) wanted.push({ strike, type, token: info.token, exch: info.exch });
+  }
+  const byExch = {};
+  for (const w of wanted) (byExch[w.exch] = byExch[w.exch] || []).push(w.token);
+
+  const depthByToken = {};
+  for (const exch of Object.keys(byExch)) {
+    const tokens = byExch[exch];
+    for (let i = 0; i < tokens.length; i += 50) {
+      const chunk = tokens.slice(i, i + 50);
+      try {
+        const d = await apiPost('/rest/secure/angelbroking/market/v1/quote/', { mode: 'FULL', exchangeTokens: { [exch]: chunk } });
+        const list = (d.data && d.data.fetched) || [];
+        for (const q of list) depthByToken[q.symbolToken] = { totBuyQuan: q.totBuyQuan || 0, totSellQuan: q.totSellQuan || 0 };
+      } catch (e) {
+        console.log('depth fetch failed for', exch, e.message);
+      }
+    }
+  }
+  const out = {};
+  for (const w of wanted) {
+    const d = depthByToken[w.token];
+    if (!d) continue;
+    const total = d.totBuyQuan + d.totSellQuan;
+    const imbalance = total > 0 ? (d.totBuyQuan - d.totSellQuan) / total : 0; // +1 = all buy pressure, -1 = all sell pressure
+    out[w.strike + '|' + w.type] = { totBuyQuan: d.totBuyQuan, totSellQuan: d.totSellQuan, imbalance: +imbalance.toFixed(3) };
+  }
+  return out;
+}
+
+// ---------------- Expiry Move Risk ----------------
+// Combines things that genuinely tend to precede sharp expiry-day moves:
+// gamma concentration near ATM (gamma peaks hardest right before expiry),
+// charm intensity (delta decay forcing dealer rehedging), OI concentration
+// (how "loaded" a few strikes are), and live order-book imbalance near ATM
+// (real buy/sell pressure building before price actually moves).
+function computeExpiryMoveRisk(rows, gexByStrike, dealerExposure, atm, cfg, dte, orderBookDepth) {
+  const nearATM = rows.filter(r => Math.abs(r.strike - atm) <= cfg.step * 2);
+  const totalGamma = rows.reduce((s, r) => s + Math.abs(r.gamma), 0) || 1e-9;
+  const nearATMGamma = nearATM.reduce((s, r) => s + Math.abs(r.gamma), 0);
+  const gammaConcentrationPct = nearATMGamma / totalGamma;
+
+  const strikeOI = {};
+  for (const r of rows) strikeOI[r.strike] = (strikeOI[r.strike] || 0) + (r.oi || 0);
+  const totalOI = Object.values(strikeOI).reduce((s, v) => s + v, 0) || 1;
+  const maxStrikeOI = Math.max(...Object.values(strikeOI), 0);
+  const oiConcentrationPct = maxStrikeOI / totalOI;
+
+  const imbalances = Object.values(orderBookDepth || {}).map(d => Math.abs(d.imbalance));
+  const avgOrderImbalance = imbalances.length ? imbalances.reduce((s, v) => s + v, 0) / imbalances.length : 0;
+
+  const dteMultiplier = dte <= 0.5 ? 1.5 : dte <= 1 ? 1.3 : dte <= 2 ? 1.1 : 1.0;
+  const charmSignal = dealerExposure ? Math.min(1, Math.abs(dealerExposure.netCharmExposure) / 5000) : 0;
+
+  let risk = (0.30 * gammaConcentrationPct + 0.20 * oiConcentrationPct + 0.25 * avgOrderImbalance + 0.25 * charmSignal) * 100 * dteMultiplier;
+  risk = Math.round(Math.max(0, Math.min(100, risk)));
+
+  const label = risk >= 65 ? 'ELEVATED — conditions consistent with a sharp expiry-style move'
+    : risk >= 40 ? 'MODERATE — some concentration building, not extreme yet'
+    : 'NORMAL — no unusual concentration right now';
+
+  return {
+    riskScore: risk, label,
+    gammaConcentrationPct: +(gammaConcentrationPct * 100).toFixed(1),
+    oiConcentrationPct: +(oiConcentrationPct * 100).toFixed(1),
+    avgOrderBookImbalance: +avgOrderImbalance.toFixed(3),
+    dteMultiplier,
+    disclaimer: 'This flags WHEN conditions resemble past sharp-move setups, not WHICH direction. Order-book imbalance can flip within minutes — treat as a live radar, not a fixed forecast.'
+  };
+}
+
 // ---------------- Spot tick history (for realized volatility + momentum) ----------------
 const spotHist = new Map(); // idx -> [{t, price}]
 function trackSpot(idx, price) {
@@ -330,6 +716,56 @@ function changeOverMinutes(arr, minutes, valueKey) {
   for (let i = 0; i < arr.length; i++) { if (arr[i].t >= cutoffT) { ref = arr[i]; break; } }
   const actualMinutes = Math.max((now.t - ref.t) / 60000, 0.25); // floor to avoid divide-by-near-zero
   return { delta: now[valueKey] - ref[valueKey], from: ref[valueKey], to: now[valueKey], actualMinutes };
+}
+
+// Change between two points in the past (e.g. "10 min ago" to "5 min ago") —
+// used to compare an OLDER window against a RECENT window, which is how you
+// detect acceleration/reversal rather than just a single running total.
+function changeBetweenMinutesAgo(arr, minutesAgoFar, minutesAgoNear, valueKey) {
+  if (arr.length < 2) return { delta: 0 };
+  const now = arr[arr.length - 1].t;
+  const farT = now - minutesAgoFar * 60000, nearT = now - minutesAgoNear * 60000;
+  let farPt = arr[0], nearPt = arr[0];
+  for (const p of arr) { if (p.t <= farT) farPt = p; }
+  for (const p of arr) { if (p.t <= nearT) nearPt = p; }
+  return { delta: nearPt[valueKey] - farPt[valueKey] };
+}
+
+// ---------------- ATM IV history (for the IV-spike + price-reversal detector) ----------------
+const atmIVHist = new Map(); // idx -> [{t, iv}]
+function trackATMIV(idx, iv) {
+  const arr = atmIVHist.get(idx) || [];
+  arr.push({ t: Date.now(), iv });
+  while (arr.length > 300) arr.shift();
+  atmIVHist.set(idx, arr);
+  return arr;
+}
+
+// The "line cross" you saw on the dual-axis chart is a visual artifact (price
+// and IV are on completely different scales) — what actually mattered was IV
+// suddenly ACCELERATING upward at the exact moment spot's short-term momentum
+// REVERSED. This detects that synchronized pattern directly from the numbers,
+// no chart normalization needed.
+function detectIVPriceInflection(spotArr, atmIVArr) {
+  if (spotArr.length < 4 || atmIVArr.length < 4) {
+    return { triggered: false, direction: 'NONE', reason: 'Not enough tick history yet' };
+  }
+  const olderIV = changeBetweenMinutesAgo(atmIVArr, 10, 5, 'iv');
+  const recentIV = changeBetweenMinutesAgo(atmIVArr, 5, 0, 'iv');
+  const ivAccelerating = recentIV.delta > 0.15 && recentIV.delta > olderIV.delta * 1.5;
+
+  const olderSpot = changeBetweenMinutesAgo(spotArr, 10, 5, 'price');
+  const recentSpot = changeBetweenMinutesAgo(spotArr, 5, 0, 'price');
+  const reversedDown = olderSpot.delta > 0 && recentSpot.delta < 0; // was rising, now falling
+  const reversedUp = olderSpot.delta < 0 && recentSpot.delta > 0;   // was falling, now rising
+
+  if (ivAccelerating && reversedDown) {
+    return { triggered: true, direction: 'BEARISH', suggestedSide: 'PE', ivChangeRecent: +recentIV.delta.toFixed(2), spotChangeRecent: +recentSpot.delta.toFixed(2), reason: 'ATM IV accelerating up while spot momentum just flipped down' };
+  }
+  if (ivAccelerating && reversedUp) {
+    return { triggered: true, direction: 'BULLISH', suggestedSide: 'CE', ivChangeRecent: +recentIV.delta.toFixed(2), spotChangeRecent: +recentSpot.delta.toFixed(2), reason: 'ATM IV accelerating up while spot momentum just flipped up' };
+  }
+  return { triggered: false, direction: 'NONE', reason: 'No synchronized IV-spike + price-reversal right now' };
 }
 
 // ---------------- Expiry helpers ----------------
@@ -445,6 +881,85 @@ function getSmoothedIV(key, rawIV) {
 // Max Pain pull, dealer gamma regime) into one composite score. This is a
 // PROBABILITY TILT, not a prediction — options markets are close to efficient,
 // so treat this as "which side has slightly better odds", never as certainty.
+// ---------------- Dealer Exposure Dashboard ----------------
+// Institutional-style metrics built from OI + Greeks: Net GEX, Net DEX, Vanna
+// Exposure, Charm Exposure, Gamma Flip (zero-gamma spot level), Call/Put Wall,
+// and a composite "Dealer Hedge Pressure" read. IMPORTANT: no exchange
+// publishes actual dealer positions — this is the same model-estimate
+// methodology institutional dashboards use (assume dealers are net short what
+// retail is net long), reverse-engineered from OI + Black-Scholes Greeks.
+function computeDealerExposure(rows, spot, cfg, oiSource, T, riskFree, divYield, atm, range) {
+  const weightOf = r => oiSource === 'NSE' ? Math.max(r.oi || 0, 0) : Math.max(r.volume, 1);
+
+  let netGEX = 0, netDEX = 0, netVanna = 0, netCharm = 0;
+  let maxCallOI = 0, callWallStrike = null, maxPutOI = 0, putWallStrike = null;
+
+  for (const r of rows) {
+    const w = weightOf(r);
+    const sign = r.type === 'CE' ? 1 : -1;
+    netGEX += r.gamma * w * cfg.lot * spot * sign;
+    netDEX += r.delta * w * cfg.lot * spot; // PE delta already negative, no extra sign needed
+    netVanna += r.vanna * w * cfg.lot;
+    netCharm += r.charm * w * cfg.lot;
+
+    const activity = oiSource === 'NSE' ? (r.oi || 0) : r.volume;
+    if (r.type === 'CE' && activity > maxCallOI) { maxCallOI = activity; callWallStrike = r.strike; }
+    if (r.type === 'PE' && activity > maxPutOI) { maxPutOI = activity; putWallStrike = r.strike; }
+  }
+
+  // Gamma Flip: hypothetical spot level where total dealer GEX crosses zero.
+  // Recompute gamma at candidate spot levels (holding OI + IV fixed) and find
+  // the sign change via linear interpolation.
+  const gexAtHypotheticalSpot = (Shyp) => {
+    let g = 0;
+    for (const r of rows) {
+      const w = weightOf(r);
+      const own = bsFull(Shyp, r.strike, T, (r.fairValueIV || r.iv) / 100, riskFree / 100, divYield / 100, r.type);
+      g += own.gamma * w * cfg.lot * Shyp * (r.type === 'CE' ? 1 : -1);
+    }
+    return g;
+  };
+  let gammaFlip = null, prevVal = null, prevS = null;
+  for (let S = atm - range; S <= atm + range; S += cfg.step / 2) {
+    const val = gexAtHypotheticalSpot(S);
+    if (prevVal != null && ((prevVal < 0 && val >= 0) || (prevVal > 0 && val <= 0))) {
+      const frac = prevVal / (prevVal - val);
+      gammaFlip = +(prevS + frac * (S - prevS)).toFixed(2);
+      break;
+    }
+    prevVal = val; prevS = S;
+  }
+
+  const gexRegimeNow = netGEX >= 0 ? 'POSITIVE' : 'NEGATIVE';
+  const spotVsFlip = gammaFlip == null ? 'unknown'
+    : spot > gammaFlip ? 'ABOVE zero-gamma — dealers long gamma here, moves tend to get dampened'
+    : 'BELOW zero-gamma — dealers short gamma here, moves tend to get amplified';
+
+  let pressureScore = gexRegimeNow === 'NEGATIVE' ? 30 : -30;
+  pressureScore += netDEX > 0 ? 20 : netDEX < 0 ? -20 : 0;
+  if (gammaFlip != null) pressureScore += spot < gammaFlip ? 25 : -25;
+  pressureScore = Math.max(-100, Math.min(100, pressureScore));
+  const pressureLabel = pressureScore > 25
+    ? 'Amplification risk — dealer hedging is more likely to accelerate a move than cushion it right now'
+    : pressureScore < -25
+    ? 'Dampening bias — dealer hedging is more likely to slow/mean-revert moves right now'
+    : 'Mixed — no strong dealer-driven directional pressure right now';
+
+  return {
+    netGEX: Math.round(netGEX), gexRegime: gexRegimeNow,
+    netDEX: Math.round(netDEX),
+    netVannaExposure: +netVanna.toFixed(2),
+    netCharmExposure: +netCharm.toFixed(2),
+    gammaFlip, spotVsFlip,
+    callWall: callWallStrike, callWallActivity: Math.round(maxCallOI),
+    putWall: putWallStrike, putWallActivity: Math.round(maxPutOI),
+    dealerHedgePressureScore: Math.round(pressureScore),
+    dealerHedgePressureLabel: pressureLabel,
+    oiBasis: oiSource === 'NSE' ? 'REAL_OI' : 'VOLUME_PROXY (no live OI source for this index — using volume as weight instead)',
+    disclaimer: 'Model estimate from your own OI + Black-Scholes Greeks — no exchange publishes actual dealer positions. This is the same reverse-engineering approach institutional dashboards use, not verified dealer data. Probabilistic tilt, not certainty.'
+  };
+}
+
 function computeMarketBias({ pcr, skew, gexRegime, spot, maxPain, momentum, ceOIchgSum, peOIchgSum }) {
   let score = 0;
   const notes = [];
@@ -541,21 +1056,20 @@ function scoreCheapCandidates(rows, spot, cfg, dte, gexRegime, expMove, minPremi
 }
 
 // ---------------- Level Confluence Score ----------------
-// Scores every strike (0-100) on how likely it is to be a REAL level vs noise,
-// using only things visible in live option data at that moment:
-//   - OI wall strength   (30%) — how much open interest is parked here
-//   - Gamma regime       (25%) — big |gamma exposure| = either a strong pin
-//                                 (dealer long gamma) or a breakout accelerant
-//                                 (dealer short gamma) at this exact strike
-//   - IV momentum        (25%) — is IV actively moving at this strike right now
-//                                 (real positioning) vs flat (stale level)
-//   - Volume spike       (20%) — real-time activity concentration
-// Historical touch-count isn't included here because a single live snapshot
-// has no memory of the past — that's exactly what the PWA's manual-level
-// input is for: you supply the "this level mattered before" part, and this
-// score tells you if TODAY's data agrees with it.
-function computeLevelConfluence(rows, gexByStrike, spot) {
+// Scores every strike (0-100) on how likely it is to be a REAL level vs noise:
+//   - OI wall strength     (25%) — how much open interest is parked here
+//   - Gamma regime         (20%) — big |gamma exposure| = pin (dealer long
+//                                   gamma) or breakout-accelerant (short gamma)
+//   - IV momentum          (20%) — is IV actively moving at this strike now
+//   - Volume spike         (15%) — real-time activity concentration
+//   - Historical respect   (20%) — how many logged swing points (past
+//                                   reversals from the Google Sheet memory)
+//                                   fall near this strike. This is the piece
+//                                   that used to be missing: today's snapshot
+//                                   has no memory, this does.
+function computeLevelConfluence(rows, gexByStrike, spot, cfg, historicalSwings) {
   const strikes = [...new Set(rows.map(r => r.strike))];
+  const tolerance = cfg.step * 0.6; // how close a past swing has to be to "count" for this strike
   const perStrike = strikes.map(K => {
     const ce = rows.find(r => r.strike === K && r.type === 'CE');
     const pe = rows.find(r => r.strike === K && r.type === 'PE');
@@ -564,33 +1078,44 @@ function computeLevelConfluence(rows, gexByStrike, spot) {
     const volumeTotal = (ce ? ce.volume : 0) + (pe ? pe.volume : 0);
     const ivMomentum = Math.max(Math.abs(ce ? ce.ivChange : 0), Math.abs(pe ? pe.ivChange : 0));
     const gammaExposure = gexByStrike[K] || 0;
-    return { strike: K, oiTotal, ceOIchg, peOIchg, volumeTotal, ivMomentum, gammaExposure };
+    const historicalTouches = (historicalSwings || []).filter(s => Math.abs(s.level - K) <= tolerance).length;
+    return { strike: K, oiTotal, ceOIchg, peOIchg, volumeTotal, ivMomentum, gammaExposure, historicalTouches };
   });
 
   const maxOI = Math.max(...perStrike.map(p => p.oiTotal), 1);
   const maxVol = Math.max(...perStrike.map(p => p.volumeTotal), 1);
   const maxGamma = Math.max(...perStrike.map(p => Math.abs(p.gammaExposure)), 1e-9);
   const maxIVmom = Math.max(...perStrike.map(p => p.ivMomentum), 1e-9);
+  const maxTouches = Math.max(...perStrike.map(p => p.historicalTouches), 1);
+  const haveHistory = (historicalSwings || []).length > 0;
 
   for (const p of perStrike) {
     const oiWallPct = p.oiTotal / maxOI;
     const gammaSignal = Math.abs(p.gammaExposure) / maxGamma;
     const ivMomentumPct = p.ivMomentum / maxIVmom;
     const volumeSpikePct = p.volumeTotal / maxVol;
+    const historicalPct = p.historicalTouches / maxTouches;
 
-    p.score = Math.round(100 * (0.30 * oiWallPct + 0.25 * gammaSignal + 0.25 * ivMomentumPct + 0.20 * volumeSpikePct));
+    // If there's no historical data yet (sheet not set up / just started),
+    // don't silently zero out 20% of the score — redistribute that weight
+    // to the live factors instead of penalizing every strike equally.
+    p.score = haveHistory
+      ? Math.round(100 * (0.25 * oiWallPct + 0.20 * gammaSignal + 0.20 * ivMomentumPct + 0.15 * volumeSpikePct + 0.20 * historicalPct))
+      : Math.round(100 * (0.30 * oiWallPct + 0.25 * gammaSignal + 0.25 * ivMomentumPct + 0.20 * volumeSpikePct));
 
     const side = p.strike < spot ? 'SUPPORT' : p.strike > spot ? 'RESISTANCE' : 'AT-SPOT';
     const zone = p.gammaExposure > 0 ? 'pin zone — tends to hold' : p.gammaExposure < 0 ? 'breakout-accelerant — moves fast if broken' : 'neutral';
     const buildup = p.peOIchg > p.ceOIchg ? 'put-writing dominant' : p.ceOIchg > p.peOIchg ? 'call-writing dominant' : 'mixed OI flow';
+    const histNote = haveHistory ? (p.historicalTouches > 0 ? p.historicalTouches + ' past reversal(s) logged near here' : 'no past reversals logged near here') : 'no history yet — building memory';
 
     p.label = side + ' (' + zone + ')';
-    p.note = buildup + ', ' + (oiWallPct > 0.6 ? 'strong' : oiWallPct > 0.3 ? 'moderate' : 'weak') + ' OI wall, ' + (p.gammaExposure >= 0 ? 'positive' : 'negative') + ' gamma here';
+    p.note = buildup + ', ' + (oiWallPct > 0.6 ? 'strong' : oiWallPct > 0.3 ? 'moderate' : 'weak') + ' OI wall, ' + (p.gammaExposure >= 0 ? 'positive' : 'negative') + ' gamma, ' + histNote;
     p.components = {
       oiWallPct: +(oiWallPct * 100).toFixed(1),
       gammaSignalPct: +(gammaSignal * 100).toFixed(1),
       ivMomentumPct: +(ivMomentumPct * 100).toFixed(1),
-      volumeSpikePct: +(volumeSpikePct * 100).toFixed(1)
+      volumeSpikePct: +(volumeSpikePct * 100).toFixed(1),
+      historicalPct: +(historicalPct * 100).toFixed(1)
     };
   }
   return perStrike.sort((a, b) => b.score - a.score);
@@ -611,6 +1136,7 @@ async function analyze(idx, expiryParam, opts = {}) {
   ]);
 
   const spotArr = trackSpot(idx, spot);
+  detectAndLogSwing(idx, spotArr); // builds the historical-memory sheet over time
   const rv = realizedVolPct(spotArr);           // independent, price-action-only vol estimate
   const momentum = momentumPct(spotArr, 20);     // recent short-term % move (existing, for marketBias)
 
@@ -774,6 +1300,7 @@ async function analyze(idx, expiryParam, opts = {}) {
   // IV smile / ATM IV
   const atmRows = rows.filter(r => r.strike === atm);
   const atmIV = atmRows.length ? atmRows.reduce((s, r) => s + r.iv, 0) / atmRows.length : rows[0].iv;
+  const atmIVArr = trackATMIV(idx, atmIV);
   const ceIVs = rows.filter(r => r.type === 'CE').sort((a, b) => a.strike - b.strike);
   const peIVs = rows.filter(r => r.type === 'PE').sort((a, b) => a.strike - b.strike);
   const skew = (peIVs.length && ceIVs.length)
@@ -793,8 +1320,9 @@ async function analyze(idx, expiryParam, opts = {}) {
   }
   const gexRegime = totalGex >= 0 ? 'POSITIVE' : 'NEGATIVE';
 
-  // Level Confluence Score — every strike scored on OI wall + gamma regime + IV momentum + volume
-  const allLevels = computeLevelConfluence(rows, gexByStrike, spot);
+  // Level Confluence Score — OI wall + gamma regime + IV momentum + volume + historical memory
+  const historicalSwings = await getHistoricalSwings(idx);
+  const allLevels = computeLevelConfluence(rows, gexByStrike, spot, cfg, historicalSwings);
   const keyLevels = allLevels.slice(0, 8);
 
   // PCR: OI-based prefer, warna volume
@@ -814,6 +1342,18 @@ async function analyze(idx, expiryParam, opts = {}) {
   }
 
   const marketBias = computeMarketBias({ pcr, skew, gexRegime: gexOut, spot, maxPain, momentum, ceOIchgSum, peOIchgSum });
+  const dealerExposure = computeDealerExposure(rows, spot, cfg, oiSource, T, RISK_FREE, DIV_YIELD, atm, range);
+
+  // Order book depth near ATM (±2 strikes, both CE/PE) — real buy/sell
+  // pressure, only fetched for a small strike window to stay light on rate limits.
+  let orderBookDepth = {};
+  if (dataSource === 'BROKER_IV') {
+    try {
+      const nearATMList = rows.filter(r => Math.abs(r.strike - atm) <= cfg.step * 2).map(r => ({ strike: r.strike, type: r.type }));
+      orderBookDepth = await getOrderBookDepth(idx, expiry, nearATMList);
+    } catch (e) { console.log('order book depth fetch failed:', e.message); }
+  }
+  const expiryMoveRisk = computeExpiryMoveRisk(rows, gexByStrike, dealerExposure, atm, cfg, dte, orderBookDepth);
 
   // ---- Gamma Blast Score (0–100) per strike ----
   const maxGamma = Math.max(...rows.map(r => r.gamma));
@@ -847,6 +1387,18 @@ async function analyze(idx, expiryParam, opts = {}) {
         ...cheapBlastCandidates.filter(r => r.type !== marketBias.suggestedSide)
       ];
 
+  // IV-spike + price-reversal inflection: when triggered, surface ONLY the
+  // cheap (₹1-20) strikes on the matching side — this is the specific "just
+  // show me the strikes" ask.
+  const ivPriceInflection = detectIVPriceInflection(spotArr, atmIVArr);
+  ivPriceInflection.matchingCandidates = ivPriceInflection.triggered
+    ? cheapBlastCandidates.filter(r => r.type === ivPriceInflection.suggestedSide).slice(0, 5)
+    : [];
+
+  // ONE combined signal — dealer hedge pressure + IV inflection + market bias/OI —
+  // deliberately conservative so it's a single unambiguous strike, not a list.
+  const ultimateSignal = computeUltimateSignal({ ivPriceInflection, marketBias, dealerExposure, cheapBlastCandidates });
+
   // Auto win-rate logging: resolve any earlier due predictions using this call's
   // fresh data, then log new predictions for the current best picks.
   await checkAndResolvePredictions(idx, rows, spot);
@@ -874,9 +1426,14 @@ async function analyze(idx, expiryParam, opts = {}) {
     lot: cfg.lot,
     dataSource, oiSource, maxPain,
     marketBias,
+    dealerExposure,
+    expiryMoveRisk,
+    orderBookDepth,
     bestCE, bestPE,
     topBlast: ranked.slice(0, 6),
     cheapBlastCandidates: cheapBlastFiltered,
+    ivPriceInflection,
+    ultimateSignal,
     keyLevels,
     allLevels,
     chain: rows,
@@ -932,6 +1489,60 @@ app.get('/spot', async (req, res) => {
       sensex: sensex.status === 'fulfilled' ? sensex.value : null
     });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+// 0.2711% first-5-min-candle reversal levels (A = high side, B = low side)
+app.get('/reversal-levels', async (req, res) => {
+  try {
+    const idx = (req.query.index || 'NIFTY').toUpperCase();
+    if (!INDEXES[idx]) return res.status(400).json({ success: false, error: 'index must be NIFTY or SENSEX' });
+    const data = await computeReversalLevels(idx);
+    res.json({ success: true, ...data });
+  } catch (e) {
+    console.error('reversal-levels error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// Combines REAL historical price zones (from Angel's daily OHLC history — where
+// price has actually reversed before) with TODAY's live OI/gamma/IV confluence
+// at the nearest option strike. This is the automated version of: mark levels
+// from history, then check today's options data before trusting them.
+app.get('/historical-zones', async (req, res) => {
+  try {
+    const idx = (req.query.index || 'NIFTY').toUpperCase();
+    if (!INDEXES[idx]) return res.status(400).json({ success: false, error: 'index must be NIFTY or SENSEX' });
+    const days = req.query.days ? parseInt(req.query.days, 10) : 60;
+    const cfg = INDEXES[idx];
+
+    const [zones, data] = await Promise.all([
+      computeHistoricalZones(idx, days),
+      analyze(idx, null, {})
+    ]);
+
+    for (const z of zones) {
+      const nearestStrike = Math.round(z.level / cfg.step) * cfg.step;
+      const liveMatch = data.allLevels.find(l => l.strike === nearestStrike);
+      z.nearestStrike = nearestStrike;
+      z.liveScore = liveMatch ? liveMatch.score : null;
+      z.liveLabel = liveMatch ? liveMatch.label : null;
+      z.liveComponents = liveMatch ? liveMatch.components : null;
+      z.masterScore = liveMatch != null ? Math.round(0.55 * z.historyScore + 0.45 * liveMatch.score) : z.historyScore;
+    }
+    zones.sort((a, b) => b.masterScore - a.masterScore);
+
+    const breakout = await computeBreakoutConfirmation(idx, zones);
+
+    res.json({
+      success: true, index: idx, spot: data.spot, days,
+      breakout,
+      note: 'historyScore = how often + how recently price has actually reversed near this zone over the lookback window. liveScore = today\'s OI/gamma/IV confluence at the nearest option strike. masterScore blends both — the closest thing to what you were doing manually.',
+      zones: zones.slice(0, 20)
+    });
+  } catch (e) {
+    console.error('historical-zones error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 // Legacy route (old PWAs use this)
@@ -997,4 +1608,67 @@ app.post('/level-score', async (req, res) => {
   }
 });
 
+// Push notification subscription management
+app.post('/subscribe', (req, res) => {
+  const sub = req.body.subscription;
+  if (!sub || !sub.endpoint) return res.status(400).json({ success: false, error: 'subscription object required' });
+  pushSubscriptions.set(sub.endpoint, sub);
+  console.log('📲 Push subscription added, total:', pushSubscriptions.size);
+  res.json({ success: true, count: pushSubscriptions.size });
+});
+
+app.post('/unsubscribe', (req, res) => {
+  const sub = req.body.subscription;
+  if (sub && sub.endpoint) pushSubscriptions.delete(sub.endpoint);
+  res.json({ success: true });
+});
+
+app.get('/vapid-public-key', (req, res) => res.json({ publicKey: VAPID_PUBLIC_KEY }));
+
+// The single combined signal — manual poll (for the PWA's own display).
+// The actual push ALERT is fired independently by the background scheduler below.
+app.get('/ultimate-signal', async (req, res) => {
+  try {
+    const idx = (req.query.index || 'NIFTY').toUpperCase();
+    if (!INDEXES[idx]) return res.status(400).json({ success: false, error: 'index must be NIFTY or SENSEX' });
+    const data = await analyze(idx, null, {});
+    res.json({ success: true, index: idx, spot: data.spot, signal: data.ultimateSignal, generatedAt: data.generatedAt });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// Background scheduler: checks BOTH indexes every 60s during market hours and
+// pushes a real phone notification the moment ultimateSignal triggers — this
+// is what lets it alert you even with the PWA closed, and catches the move
+// within ~1 minute rather than waiting for a chart's 5-min candle to close.
+const lastAlerted = new Map(); // idx -> {key, time}
+async function ultimateAlertTick() {
+  if (!pushSubscriptions.size) return;
+  const now = istNow();
+  const mins = now.getUTCHours() * 60 + now.getUTCMinutes();
+  if (mins < 9 * 60 + 15 || mins > 15 * 60 + 30) return; // market hours only
+
+  for (const idx of Object.keys(INDEXES)) {
+    try {
+      const data = await analyze(idx, null, {});
+      const sig = data.ultimateSignal;
+      if (!sig || !sig.triggered) continue;
+      const key = idx + '|' + sig.strike + '|' + sig.type;
+      const last = lastAlerted.get(idx);
+      if (last && last.key === key && Date.now() - last.time < 20 * 60000) continue; // don't repeat same strike within 20 min
+      lastAlerted.set(idx, { key, time: Date.now() });
+      await broadcastPush({
+        title: idx + ' Signal: ' + sig.label,
+        body: sig.reasons.join(' · '),
+        index: idx, strike: sig.strike, optType: sig.type, ltp: sig.ltp
+      });
+      console.log('🔔 Pushed alert:', idx, sig.label);
+    } catch (e) { console.log('ultimateAlertTick error for', idx, e.message); }
+  }
+}
+setInterval(ultimateAlertTick, 60000);
+
 app.listen(PORT, () => console.log('🚀 Gamma X backend on :' + PORT));
+
+
